@@ -3,6 +3,8 @@
 安徽理工大学(AUST)校园网自动登录
 - 修复：门户 302 不再误判为已联网
 - 支持 Dr.COM 门户状态检测 + 外网连通性双重校验
+- 开机登录（--boot）：最多 2 次尝试（第 1 次失败隔 5s 再试），仍失败即放弃
+- 断开连接（--logout / 菜单 [8]）：注销门户登录
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -25,11 +28,15 @@ ROOT = Path(__file__).parent
 CONFIG_FILE = ROOT / "config.yml"
 LOG_FILE = ROOT / "logs" / "campus-login.log"
 TASK_PS1 = ROOT / "_task.ps1"
+NOTIFY_PS1 = ROOT / "_notify.ps1"
 LOG_DIR = ROOT / "logs"
+BOOT_MARKER = LOG_DIR / ".last-boot-login"
 
 PORTAL_BASE = "http://10.255.0.19"
+PORTAL_HOST = "10.255.0.19"
 PORTAL_PAGE = f"{PORTAL_BASE}/"
 LOGIN_URL = f"{PORTAL_BASE}/drcom/login"
+LOGOUT_URL = f"{PORTAL_BASE}/drcom/logout"
 
 # Dr.COM 门户 HTML 标记：1=已登录，0=未登录
 PORTAL_LOGGED_IN = "Dr.COMWebLoginID_1"
@@ -161,6 +168,70 @@ def disable_keepalive() -> tuple[bool, str]:
     return False, f"配置已更新，但计划任务暂停失败：{msg}"
 
 
+# ---------------------------------------------------------------------------
+# 气泡通知（计划任务静默运行时唯一可见的失败信号）
+# ---------------------------------------------------------------------------
+
+
+def notify(title: str, message: str, level: str = "Warning") -> None:
+    """桌面气泡提示（计划任务静默运行时唯一可见的失败信号）；失败不影响主流程。"""
+    if not NOTIFY_PS1.exists():
+        return
+    try:
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(NOTIFY_PS1),
+                "-Title",
+                title,
+                "-Message",
+                message,
+                "-Level",
+                level,
+            ],
+            capture_output=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def get_boot_task_info() -> dict[str, Any]:
+    """开机登录计划任务状态（来自 _task.ps1 status 的 boot 字段）。"""
+    task = get_task_status()
+    boot = task.get("boot")
+    if not isinstance(boot, dict):
+        return {"exists": False, "enabled": False, "state": "Unknown"}
+    return boot
+
+
+def install_boot_task() -> tuple[bool, str]:
+    ok, msg = call_task_ps1("boot-register")
+    if ok:
+        return True, (
+            "已安装开机登录服务（开机 + 登录各触发一次，最多 2 次登录尝试）\n"
+            "策略：第 1 次失败后隔 5s 重试第 2 次；仍失败即放弃（不循环重试）。"
+        )
+    return False, (
+        f"安装失败：{msg}\n"
+        "请右键「管理.bat」→ 以管理员身份运行后重试（注册计划任务需要管理员权限）。"
+    )
+
+
+def uninstall_boot_task() -> tuple[bool, str]:
+    ok, msg = call_task_ps1("boot-unregister")
+    if ok:
+        return True, "已卸载开机登录服务（开机不再自动登录）"
+    return False, f"卸载失败：{msg}\n请以管理员身份运行「管理.bat」后重试。"
+
+
 def read_last_log_lines(count: int = 10) -> list[str]:
     if not LOG_FILE.exists():
         return []
@@ -179,26 +250,29 @@ def portal_status_label(portal: str | None) -> str:
     }.get(portal, str(portal))
 
 
-def task_status_label(task: dict[str, Any]) -> str:
-    if task.get("error"):
-        return "查询失败"
-    if not task.get("exists"):
+def keepalive_task_label(status: dict[str, Any]) -> str:
+    """菜单用：get_keepalive_status() 的字段名与计划任务 JSON 不同，不能直接复用 task_status_label。"""
+    if not status.get("task_exists"):
         return "未安装"
-    if task.get("enabled"):
-        return "已启用"
-    return "已暂停"
+    if status.get("task_enabled"):
+        return f"已启用（{status.get('task_state')}）"
+    return f"已暂停（{status.get('task_state')}）"
 
 
 def get_keepalive_status() -> dict[str, Any]:
-    """汇总保活与任务状态（供菜单显示）。"""
+    """汇总保活/任务/开机服务状态（供菜单显示）。"""
     config = get_config()
     task = get_task_status()
     last_lines = read_last_log_lines(1)
+    boot = task.get("boot")
+    if not isinstance(boot, dict):
+        boot = {"exists": False, "enabled": False, "state": "Unknown"}
     return {
         "config_on": is_keepalive_enabled(config),
         "task_exists": task.get("exists", False),
         "task_enabled": task.get("enabled", False),
         "task_state": task.get("state", "Unknown"),
+        "boot": boot,
         "last_log_line": last_lines[-1] if last_lines else "（暂无）",
     }
 
@@ -221,7 +295,10 @@ def run_menu() -> None:
         print(f"网络状态 : {'在线' if online else '离线'}")
         print(f"门户状态 : {portal_status_label(portal)}")
         print(f"自动保活 : {'开启' if status['config_on'] else '关闭'}")
-        print(f"计划任务 : {task_status_label(status)}")
+        print(f"计划任务 : {keepalive_task_label(status)}")
+        boot = status["boot"]
+        boot_label = f"已安装（{boot.get('state')}）" if boot.get("exists") else "未安装"
+        print(f"开机登录 : {boot_label}")
         print(f"最近日志 : {status['last_log_line']}")
         print("================================")
         print("[1] 立即检测并登录（单次）")
@@ -229,14 +306,13 @@ def run_menu() -> None:
         print("[3] 关闭后台保活")
         print("[4] 前台守护（本窗口循环，自动暂停计划任务）")
         print("[5] 查看最近 10 条日志")
-        print("[0] 退出")
+        print("[6] 安装/更新开机登录服务（开机自动登录，最多 2 次）")
+        print("[7] 卸载开机登录服务")
+        print("[8] 断开连接（退出门户登录）")
         print()
 
         choice = input("请选择: ").strip()
 
-        if choice == "0":
-            print("再见。")
-            return
         if choice == "1":
             run_once(config)
         elif choice == "2":
@@ -266,6 +342,19 @@ def run_menu() -> None:
             else:
                 print("（暂无日志）")
             print("==============================")
+        elif choice == "6":
+            ok, msg = install_boot_task()
+            print(msg)
+        elif choice == "7":
+            ok, msg = uninstall_boot_task()
+            print(msg)
+        elif choice == "8":
+            if status["config_on"]:
+                print("注意：后台保活已开启，最多 5 分钟后会自动重新登录（想真断开先选 [3] 关闭保活）。")
+            if input("确认断开当前登录? (y/N): ").strip().lower() == "y":
+                logout(config)
+            else:
+                print("已取消。")
         else:
             print("无效选项，请重试。")
 
@@ -383,6 +472,57 @@ def login(config: dict[str, Any]) -> bool:
         return False
 
 
+def do_logout(timeout: float = 5.0) -> bool:
+    """调用 Dr.COM 注销接口，返回是否拿到合法的 dr1002 回调。"""
+    params = {
+        "callback": "dr1002",
+        "jsVersion": "4.1",
+        "v": str(int(time.time() * 1000)),
+        "lang": "zh-cn",
+    }
+    try:
+        r = requests.get(LOGOUT_URL, params=params, timeout=timeout)
+        log(f"注销请求 HTTP {r.status_code}")
+        text = r.text.strip()
+        if text.startswith("dr1002(") and text.endswith(")"):
+            try:
+                payload = json.loads(text[7:-1])
+            except json.JSONDecodeError:
+                payload = {}
+            msg = payload.get("msga") or payload.get("msg") or payload.get("result")
+            log(f"注销响应 result={payload.get('result')} msg={msg}")
+            return True
+        log(f"注销响应（非 JSON）: {text[:200]}")
+        return False
+    except requests.Timeout:
+        log("错误：注销请求超时")
+        return False
+    except requests.ConnectionError:
+        log("错误：无法连接认证服务器 10.255.0.19")
+        return False
+    except Exception as e:
+        log(f"错误：{e}")
+        return False
+
+
+def logout(config: dict[str, Any]) -> bool:
+    """断开连接（注销门户登录）。以实际网络状态为准判定结果，不信接口自报。"""
+    timeout = float(config.get("timeout", 5))
+    log("=" * 10 + " 断开连接（注销门户登录） " + "=" * 10)
+    api_ok = do_logout(timeout)
+    time.sleep(2)
+    online = is_online(config)
+    portal = check_portal_status(timeout)
+    if online:
+        log(
+            f"注销后仍可上网（门户：{portal_status_label(portal)}，"
+            f"接口返回={'正常' if api_ok else '异常'}）→ 视为未断开"
+        )
+        return False
+    log(f"已断开：门户 {portal_status_label(portal)}，外网探测不通过")
+    return True
+
+
 def run_post_login(config: dict[str, Any]) -> None:
     cmd = config.get("post_login_cmd")
     if not cmd:
@@ -450,6 +590,85 @@ def run_watch(config: dict[str, Any]) -> None:
         time.sleep(interval)
 
 
+def wait_for_portal_reachable(host: str, timeout: int, port: int = 80) -> bool:
+    """等待校园网就绪（门户 TCP 可连）。不计入登录尝试次数。"""
+    deadline = time.monotonic() + max(0, timeout)
+    next_note = time.monotonic() + 15
+    while True:
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                return True
+        except OSError:
+            pass
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        if now >= next_note:
+            next_note = now + 15
+            log(f"等待校园网就绪（{host}:{port} 暂不可达）...")
+        time.sleep(3)
+
+
+def run_boot(config: dict[str, Any], *, force: bool = False) -> int:
+    """开机自动登录。
+
+    硬规则（避免无意义反复试）：
+      - 登录固定最多 2 次；等待网络就绪不计次。
+      - 第 1 次失败后等 retry_wait 秒再试第 2 次。
+      - 两次都失败就结束，不循环、不定时重试。
+      - 不碰任何第三方软件（代理/防火墙等一律不动）。
+    """
+    guard = int(config.get("boot_guard_seconds", 600))
+    if not force and BOOT_MARKER.exists():
+        try:
+            age = time.time() - BOOT_MARKER.stat().st_mtime
+        except OSError:
+            age = float(guard) + 1
+        if age < guard:
+            log(f"本次开机 {int(age)}s 前已执行过开机登录，跳过（需强制用 --force）")
+            return 0
+
+    log("=" * 18 + " 开机自动登录开始 " + "=" * 18)
+
+    wait_sec = int(config.get("boot_wait_network", 90))
+    if not wait_for_portal_reachable(PORTAL_HOST, wait_sec):
+        log(f"等待 {wait_sec}s 后门户 {PORTAL_HOST} 仍不可达，判定网络未就绪，本次开机登录放弃")
+        return 1
+
+    BOOT_MARKER.parent.mkdir(exist_ok=True)
+    BOOT_MARKER.write_text(bj_now(), encoding="utf-8")
+
+    log("第 1/2 次尝试：")
+    rc = run_once(config)
+    if rc == 0:
+        log("第 1 次尝试成功")
+        log("=" * 18 + " 开机自动登录结束 " + "=" * 18)
+        return 0
+
+    log("第 1 次尝试失败")
+
+    retry_wait = max(0.0, float(config.get("retry_wait", 5)))
+    if retry_wait > 0:
+        log(f"等待 {retry_wait:g}s 后第 2 次尝试...")
+        time.sleep(retry_wait)
+
+    log("第 2/2 次尝试：")
+    rc2 = run_once(config)
+
+    if rc2 == 0:
+        log("第 2 次尝试成功")
+        log("=" * 18 + " 开机自动登录结束 " + "=" * 18)
+        return 0
+
+    log("第 2 次尝试仍失败 → 按策略放弃，不再重试")
+    log("=" * 18 + " 开机自动登录结束 " + "=" * 18)
+    notify(
+        "校园网自动登录失败",
+        "开机 2 次尝试均失败。请打开 管理.bat 手动登录，或检查账号/运营商/密码。",
+    )
+    return 1
+
+
 def main() -> None:
     global _QUIET
 
@@ -459,6 +678,18 @@ def main() -> None:
         "--scheduled",
         action="store_true",
         help="计划任务调用；auto_keepalive 为 false 时直接跳过",
+    )
+    parser.add_argument(
+        "--boot",
+        action="store_true",
+        help="开机登录：最多 2 次尝试，失败即结束（不重复试、不碰第三方软件）",
+    )
+    parser.add_argument("--logout", action="store_true", help="断开连接（注销门户登录）")
+    parser.add_argument(
+        "--install-boot", action="store_true", help="安装/更新开机登录计划任务"
+    )
+    parser.add_argument(
+        "--uninstall-boot", action="store_true", help="卸载开机登录计划任务"
     )
     parser.add_argument("--watch", action="store_true", help="循环守护模式")
     parser.add_argument("--force", action="store_true", help="忽略在线检测，强制登录")
@@ -474,6 +705,16 @@ def main() -> None:
 
     config = get_config()
 
+    if args.install_boot:
+        ok, msg = install_boot_task()
+        print(msg)
+        sys.exit(0 if ok else 1)
+
+    if args.uninstall_boot:
+        ok, msg = uninstall_boot_task()
+        print(msg)
+        sys.exit(0 if ok else 1)
+
     if args.menu:
         run_menu()
         return
@@ -486,9 +727,15 @@ def main() -> None:
         log(f"综合判定={'在线' if online else '离线'}")
         sys.exit(0 if online else 1)
 
+    if args.logout:
+        sys.exit(0 if logout(config) else 1)
+
     if args.watch:
         run_watch(config)
         return
+
+    if args.boot:
+        sys.exit(run_boot(config, force=args.force))
 
     # 默认 & --once：单次运行（手动运行不受 auto_keepalive 限制）
     sys.exit(run_once(config, force=args.force, scheduled=args.scheduled))

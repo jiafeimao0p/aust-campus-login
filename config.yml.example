@@ -26,5 +26,14 @@ watch_interval: 300
 # 推荐在「管理.bat」菜单 [2]/[3] 切换，无需手改
 auto_keepalive: false
 
+# ---- 开机登录（计划任务 AUST-Campus-Login-Boot 调用 --boot）----
+# 等网络就绪（门户 TCP 可连）的秒数；这段等待不计入 2 次登录尝试
+boot_wait_network: 90
+# 同一次开机内的去重窗口（秒）：开机触发 + 登录触发只真心跑一次；设 0 = 每次触发都跑
+boot_guard_seconds: 600
+
+# 第 1 次失败后，隔几秒再试第 2 次
+retry_wait: 5
+
 # 登录成功后可选执行的命令（例如重启 cloudflared）
 # post_login_cmd: "pm2 restart cloudflared"
