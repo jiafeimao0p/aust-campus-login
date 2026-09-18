@@ -1,0 +1,13 @@
+# .bat 必须保持 CRLF 行尾。
+#
+# 原因：cmd.exe 读取「LF 行尾 + UTF-8 中文多字节 + chcp 65001」的批处理时，行偏移会错位，
+# 吃掉下一行的行首字节。实测后果：
+#   net session >nul 2>&1   ->  被切成 `net session >` + `nul 2>&1`
+#   echo 需要管理员权限...   ->  丢掉 `echo`，中文被截断成乱码后当命令执行
+#   if (...) { Start-Process -Verb RunAs }  ->  提权语句脱离判断无条件执行，无限弹窗
+#
+# core.autocrlf 只是本地配置，这里用 eol=crlf 强约束：无论 core.autocrlf 怎么设，
+# 任何平台检出 *.bat 都是 CRLF。
+*.bat text eol=crlf
+
+# PowerShell 对两种行尾都健壮，无需约束。
