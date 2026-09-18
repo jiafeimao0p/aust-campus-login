@@ -1,4 +1,4 @@
-# 手机 Agent 交接：AUST 校园网全自动登录
+﻿# 手机 Agent 交接：AUST 校园网全自动登录
 
 ## 目标
 
@@ -6,7 +6,7 @@
 
 ## 当前状态（PC 侧）
 
-- 仓库：`d:\wifi\aust-campus-login`
+- 仓库：`E:\projects\development\aust-campus-login`
 - 已准备精简包：`mobile/`（无 Windows 计划任务 / 菜单）
 - **ADB 当时无设备**（`adb devices` 空），PC agent 未能推送/实测
 - 凭据：用户本机有 `config.yml`，**勿把 password 写入文档或聊天**
